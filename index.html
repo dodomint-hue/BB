@@ -23,7 +23,7 @@ if (location.protocol === 'file:') {
 }
 </script>
 <script>
-window.BBTECH_BUILD = '2026-11-05.3';
+window.BBTECH_BUILD = '2026-12-17.1';
 if (typeof window.Chart === 'undefined') {
   window.Chart = class ChartFallback {
     constructor(ctx, config) {
@@ -1374,25 +1374,104 @@ function parseIntegratedRosterWB(wb) {
   const col = (l) => XLSX.utils.decode_col(l);
   const ci = { v: col('D'), role: col('G'), name: col('K'), join: col('CH'), email: col('CU') };
   // 열이 밀린 경우 대비: 머리글 행(성명·입사일)에서 이름으로 다시 찾음
+  let hi = 2;
   for (let i=0;i<Math.min(rows.length,10);i++){
     const line = (rows[i]||[]).map(x => String(x).replace(/\s+/g,''));
     if (!line.includes('성명') || !line.includes('입사일')) continue;
+    hi = i;
     const at = (re, cur) => re.test(line[cur]||'') ? cur : line.findIndex(c => re.test(c));
     ci.v = at(/^소속$/, ci.v); ci.role = at(/^구분$/, ci.role); ci.name = at(/^성명$/, ci.name);
     ci.join = at(/^입사일$/, ci.join); ci.email = at(/dailyreport/i, ci.email);
     break;
   }
+  const att = _parseRosterAttendance(rows, hi, ci);
   const out = [];
-  for (const r of rows) {
+  for (let i=0;i<rows.length;i++) {
+    const r = rows[i];
     const role = String(r[ci.role]||'').trim();
     if (!ROSTER_TARGET_ROLES.test(role)) continue;
     const name = String(r[ci.name]||'').trim();
     const email = ci.email>=0 ? String(r[ci.email]||'').trim().toLowerCase() : '';
     if (!name && !email) continue;
     const vraw = String(r[ci.v]||'').trim();
-    out.push({ v: _vendor(vraw) || vraw || '미지정', vf: vraw, name, email, left: false, j: ci.join>=0 ? _rosterDateStr(r[ci.join]) : '', role });
+    const p = { v: _vendor(vraw) || vraw || '미지정', vf: vraw, name, email, left: false, j: ci.join>=0 ? _rosterDateStr(r[ci.join]) : '', role };
+    if (att) { p.ar = [[att.from, att.to]]; p.wd = att.worked(r); }
+    out.push(p);
   }
   return out;
+}
+// [2026-12-17] 통합근무현황 날짜별 근무(근무·O/T 시간) → 출근하지 않은 날은 미제출 판정에서 뺀다.
+//  머리글 행의 일(day) 숫자 열 = 근무, 바로 오른쪽 = O/T. 날짜는 TODAY 열(없으면 제목 날짜)을 기준으로 연속 날짜로 매김.
+//  판정 범위(ar) = 첫 날 ~ 근무 입력이 된 마지막 날(그날 근무자가 전체의 10% 이상인 마지막 날, TODAY 이하).
+function _parseRosterAttendance(rows, hi, ci) {
+  const hdr = rows[hi] || [];
+  const norm = (x) => String(x == null ? '' : x).replace(/\s+/g,'');
+  const tIdx = hdr.findIndex(c => /^TODAY$/i.test(norm(c)));
+  let today = '';
+  if (tIdx >= 0) for (let i=hi+2;i<Math.min(rows.length,hi+15)&&!today;i++) today = _rosterDateStr((rows[i]||[])[tIdx]);
+  if (!today) for (let i=0;i<hi&&!today;i++) today = _rosterDateStr((rows[i]||[])[0]);
+  if (!today) return null;
+  let stop = hdr.findIndex(c => /^TOTAL$/i.test(norm(c))); if (stop < 0) stop = hdr.length;
+  const cols = [];
+  for (let c=Math.max(ci.name,0)+1; c<stop; c++) {
+    const s = norm(hdr[c]);
+    if (/^\d{1,2}$/.test(s) && +s >= 1 && +s <= 31) cols.push({ c, day: +s });
+  }
+  if (cols.length < 5) return null;
+  const hours = (r, c) => { const a = Number(r[c]), b = Number(r[c+1]); return (isFinite(a) && a > 0 ? a : 0) + (isFinite(b) && b > 0 ? b : 0); };
+  const data = rows.slice(hi+2).filter(r => r && ROSTER_TARGET_ROLES.test(String(r[ci.role]||'').trim()));
+  const colCount = cols.map(x => data.reduce((s, r) => s + (hours(r, x.c) > 0 ? 1 : 0), 0));
+  // TODAY의 일(day)과 같은 열: 여러 개면(기간이 한 달 넘음) 근무 입력이 있는 마지막 것
+  const tDay = +today.slice(8);
+  let k = -1;
+  cols.forEach((x, i) => { if (x.day === tDay && (k < 0 || colCount[i] > 0)) k = i; });
+  if (k < 0) return null;
+  cols.forEach((x, i) => { x.d = addDaysStr(today, i - k); if (+x.d.slice(8) !== x.day) x.d = ''; });
+  const thr = Math.max(1, Math.round(data.length * 0.1));
+  let from = '', to = '';
+  cols.forEach((x, i) => { if (!x.d || x.d > today) return; if (!from) from = x.d; if (colCount[i] >= thr) to = x.d; });
+  if (!from || !to) return null;
+  const use = cols.filter(x => x.d && x.d >= from && x.d <= to);
+  return { from, to, worked: (r) => use.filter(x => hours(r, x.c) > 0).map(x => x.d) };
+}
+// 이전 통합근무현황 파일들의 근무 기록을 현재 명단에 합침(이메일 → 이름 순으로 같은 사람 찾기). 겹치는 날짜는 최신 파일 우선.
+async function _rosterMergeOlder(list, dir, latestName) {
+  const byE = new Map(), byN = new Map(), nCnt = {};
+  for (const p of list) { const n = _normName(p.name); if (n) nCnt[n] = (nCnt[n]||0) + 1; }
+  for (const p of list) { if (p.email) byE.set(p.email, p); const n = _normName(p.name); if (n && nCnt[n] === 1) byN.set(n, p); }
+  const files = [];
+  for await (const [name, h] of dir.entries()) {
+    if (h.kind !== 'file' || name === latestName || name.startsWith('~$') || !/\.xlsx?$/i.test(name)) continue;
+    files.push(await h.getFile());
+  }
+  files.sort((a, b) => b.name.localeCompare(a.name));   // 최신 파일부터
+  let used = 0;
+  for (const f of files) {
+    let old = null;
+    try { old = parseIntegratedRosterWB(XLSX.read(new Uint8Array(await f.arrayBuffer()), { type:'array' })); } catch(e) {}
+    if (!old || !old.length || !old[0].ar) continue;
+    used++;
+    for (const o of old) {
+      const n = _normName(o.name);
+      const p = (o.email && byE.get(o.email)) || (n ? byN.get(n) : null);
+      if (!p || !o.ar) continue;
+      const covered = (d) => (p.ar || []).some(a => d >= a[0] && d <= a[1]);
+      const [f0, t0] = o.ar[0];
+      // 이미 덮인 날짜를 뺀 구간만 추가
+      const add = [];
+      let segS = '', prev = '';
+      for (let d = f0; d <= t0; d = addDaysStr(d, 1)) {
+        if (!covered(d)) { if (!segS) segS = d; prev = d; }
+        else if (segS) { add.push([segS, prev]); segS = ''; }
+      }
+      if (segS) add.push([segS, prev]);
+      if (!add.length) continue;
+      const inAdd = (d) => add.some(a => d >= a[0] && d <= a[1]);
+      p.ar = (p.ar || []).concat(add);
+      p.wd = (p.wd || []).concat((o.wd || []).filter(inAdd)).sort();
+    }
+  }
+  return used;
 }
 function parseRosterWB(wb) {
   const integ = parseIntegratedRosterWB(wb);
@@ -1593,7 +1672,8 @@ function openRosterCheckModal() {
   }
 
   // 사람별: 보고한 날 / 미제출한 날 계산 (재직자만)
-  const submitted = [], missing = [], grace = [];
+  const submitted = [], missing = [], grace = [], absent = [];
+  let offTotal = 0;
   for (const p of target) {
     const pe = p.email, pn = _normName(p.name);
     const isDup = pn && nameCount[pn] >= 2;       // 동명이인 → 이름 보조 사용 안 함
@@ -1601,15 +1681,21 @@ function openRosterCheckModal() {
     let anyReport = false;
     // [2026-11-05] 입사일 + 3일 이전 작업일은 판정하지 않음
     const dueFrom = _rosterDueFrom(p);
-    const myDays = dueFrom ? workdays.filter(d => d >= dueFrom) : workdays;
-    if (!myDays.length) { grace.push({ ...p, dueFrom }); continue; }
+    const dueDays = dueFrom ? workdays.filter(d => d >= dueFrom) : workdays;
+    if (!dueDays.length) { grace.push({ ...p, dueFrom }); continue; }
+    // [2026-12-17] 통합근무현황 근무 기록이 있는 기간에 출근하지 않은 날은 판정하지 않음
+    const wdSet = new Set(p.wd || []);
+    const offDates = dueDays.filter(d => (p.ar || []).some(a => d >= a[0] && d <= a[1]) && !wdSet.has(d));
+    const myDays = offDates.length ? dueDays.filter(d => !offDates.includes(d)) : dueDays;
+    offTotal += offDates.length;
+    if (!myDays.length) { absent.push({ ...p, dueFrom, offDates }); continue; }
     for (const d of myDays) {
       const byEmail = pe && byDateEmail.get(d).has(pe);
       const byName  = !isDup && pn && byDateName.get(d).has(pn);   // 동명이인이면 이름 매칭 제외
       const repd = byEmail || byName;
       if (repd) anyReport = true; else missDates.push(d);
     }
-    const rec = { ...p, dueFrom, missDates, missCount: missDates.length, workdayN: myDays.length, dup: isDup };
+    const rec = { ...p, dueFrom, missDates, offDates, missCount: missDates.length, workdayN: myDays.length, dup: isDup };
     if (anyReport && missDates.length === 0) submitted.push(rec);
     else missing.push(rec);   // 한 번이라도 빠진 사람 = 미제출 목록(어느 날 빠졌는지 포함)
   }
@@ -1617,7 +1703,7 @@ function openRosterCheckModal() {
   missing.sort((x,y) => y.missCount - x.missCount);
   const periodTxt = (pStart===pEnd) ? pStart : (pStart + ' ~ ' + pEnd);
   document.getElementById('hmModalSub').textContent =
-    '기간 ' + periodTxt + ' · 작업일 ' + workdays.length + '일' + sunTxt + (bbOn ? ' · [' + bbFilterLabel() + '] 대상 ' + target.length + '명 / 재직 ' + activeRoster.length + '명' : ' · 재직 ' + activeRoster.length + '명') + (leftCount ? ' (퇴사 ' + leftCount + '명 제외)' : '') + (grace.length ? ' · 입사 ' + ROSTER_GRACE_DAYS + '일 유예 ' + grace.length + '명' : '') + ' · 전일제출 ' + submitted.length + '명 · 미제출(일부 포함) ' + missing.length + '명';
+    '기간 ' + periodTxt + ' · 작업일 ' + workdays.length + '일' + sunTxt + (bbOn ? ' · [' + bbFilterLabel() + '] 대상 ' + target.length + '명 / 재직 ' + activeRoster.length + '명' : ' · 재직 ' + activeRoster.length + '명') + (leftCount ? ' (퇴사 ' + leftCount + '명 제외)' : '') + (grace.length ? ' · 입사 ' + ROSTER_GRACE_DAYS + '일 유예 ' + grace.length + '명' : '') + (absent.length ? ' · 기간 내 미출근 ' + absent.length + '명' : '') + ' · 전일제출 ' + submitted.length + '명 · 미제출(일부 포함) ' + missing.length + '명';
 
   // 업체별 미제출 그룹
   const byV = {};
@@ -1660,7 +1746,7 @@ function openRosterCheckModal() {
         h += '<tr style="border-bottom:1px solid #f7f7f7;">'
           + '<td style="padding:4px 6px;font-size:12px;font-weight:600;white-space:nowrap;">'+esc(p.name||'(이름없음)')+badge+dupBadge+'<div style="font-size:10px;color:#aaa;font-weight:400;">'+esc(p.email||'(이메일 없음 · 이름으로 판정)')+(p.j ? ' · 입사 '+esc(p.j.slice(2))+(p.dueFrom && p.dueFrom > workdays[0] ? ' (판정 '+esc(p.dueFrom.slice(5))+'~)' : '') : '')+'</div></td>'
           + '<td style="padding:4px 6px;font-size:12px;font-weight:700;color:#c0392b;white-space:nowrap;">'+p.missCount+'/'+p.workdayN+'일</td>'
-          + '<td style="padding:4px 6px;font-size:11px;color:#555;">'+esc(fmtDates(p.missDates))+'</td></tr>';
+          + '<td style="padding:4px 6px;font-size:11px;color:#555;">'+esc(fmtDates(p.missDates))+(p.offDates && p.offDates.length ? '<div style="font-size:10px;color:#aaa;">미출근 제외: '+esc(fmtDates(p.offDates))+'</div>' : '')+'</td></tr>';
       }
       h += '</tbody></table></div>';
     }
@@ -1676,11 +1762,17 @@ function openRosterCheckModal() {
     h += '<div style="margin-top:12px;font-size:11px;color:#777;background:#f7f8fa;border-radius:6px;padding:6px 8px;"><b>입사 '+ROSTER_GRACE_DAYS+'일 유예 '+grace.length+'명</b> (입사일+'+ROSTER_GRACE_DAYS+'일부터 판정): '
       + grace.map(p => esc((p.v||'')+' '+(p.name||'')) + '(' + esc((p.j||'').slice(5)) + ' 입사→' + esc((p.dueFrom||'').slice(5)) + '~)').join(', ') + '</div>';
   }
+  // [2026-12-17] 통합근무현황 근무 기록상 기간 내 출근일이 없는 사람
+  const attRanges = (_rosterMeta && _rosterMeta.att) || [];
+  if (absent.length || offTotal) {
+    h += '<div style="margin-top:12px;font-size:11px;color:#777;background:#f7f8fa;border-radius:6px;padding:6px 8px;"><b>미출근 제외</b> — 통합근무현황 근무 기록(' + esc(attRanges.join(', ')) + ')에서 근무·O/T가 없는 날은 판정하지 않음 · 제외한 날 합계 ' + offTotal + '일'
+      + (absent.length ? '<br><b>기간 내 출근 없음 ' + absent.length + '명</b>: ' + absent.map(p => esc((p.v||'') + ' ' + (p.name||''))).join(', ') : '') + '</div>';
+  }
   // 명단 관리 footer
   _missingCache = missing;
   _missingWorkdays = workdays;
   const metaTxt = _rosterMeta && _rosterMeta.file ? ('현재 명단: ' + esc(_rosterMeta.file) + ' (' + (_rosterMeta.count||_roster.length) + '명, ' + esc(_rosterMeta.loadedAt||'') + ' 반영). ') : '';
-  h += '<div style="margin-top:14px;border-top:1px solid #f0f0f0;padding-top:8px;font-size:11px;color:#999;">' + metaTxt + '명단 갱신: "📁 폴더에서 최신 명단" 또는 상단 "👥 명단 업로드"로 새 파일을 올리면 교체됩니다. 통합근무현황 파일은 구분(G열)이 배관·용접사인 인원만 대상, 입사일+'+ROSTER_GRACE_DAYS+'일부터 판정. '
+  h += '<div style="margin-top:14px;border-top:1px solid #f0f0f0;padding-top:8px;font-size:11px;color:#999;">' + metaTxt + '명단 갱신: "📁 폴더에서 최신 명단" 또는 상단 "👥 명단 업로드"로 새 파일을 올리면 교체됩니다. 통합근무현황 파일은 구분(G열)이 배관·용접사인 인원만 대상, 입사일+'+ROSTER_GRACE_DAYS+'일부터 판정, 근무 기록이 있는 기간은 출근한 날만 판정' + (attRanges.length ? '' : '(현재 명단에 근무 기록 없음 — 폴더에서 다시 불러오면 반영)') + '. '
     + '<a href="#" onclick="if(confirm(\'명단을 모두 삭제할까요?\')){_roster=[];saveRoster();openRosterCheckModal();}return false;" style="color:#c0392b;">명단 삭제</a></div>';
   document.getElementById('hmModalBody').innerHTML = h;
   document.getElementById('hmModalOverlay').style.display = 'flex';
@@ -1698,15 +1790,16 @@ function exportMissingXlsx() {
   const wb = XLSX.utils.book_new();
   // 시트1: 요약 (미제출 일수 + 미제출 날짜 나열)
   const s1 = [['업체','이름','이메일','입사일','판정 시작일(입사+'+ROSTER_GRACE_DAYS+'일)','미제출 일수','대상 작업일(일요일 제외)','미제출 날짜']];
-  for (const p of _missingCache) s1.push([p.vf||p.v||'', p.name||'', p.email||'', p.j||'', p.dueFrom||'', p.missCount, p.workdayN, (p.missDates||[]).join(', ')]);
+  s1[0].push('미출근 제외 날짜');
+  for (const p of _missingCache) s1.push([p.vf||p.v||'', p.name||'', p.email||'', p.j||'', p.dueFrom||'', p.missCount, p.workdayN, (p.missDates||[]).join(', '), (p.offDates||[]).join(', ')]);
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s1), '미제출 요약');
   // 시트2: 날짜 x 사람 매트릭스 (O=제출 / X=미제출)
   const wd = _missingWorkdays || [];
   const head = ['업체','이름'].concat(wd);
   const s2 = [head];
   for (const p of _missingCache) {
-    const missSet = new Set(p.missDates||[]);
-    s2.push([p.vf||p.v||'', p.name||''].concat(wd.map(d => (p.dueFrom && d < p.dueFrom) ? '-' : missSet.has(d) ? 'X' : 'O')));
+    const missSet = new Set(p.missDates||[]), offSet = new Set(p.offDates||[]);
+    s2.push([p.vf||p.v||'', p.name||''].concat(wd.map(d => (p.dueFrom && d < p.dueFrom) ? '-' : offSet.has(d) ? '휴' : missSet.has(d) ? 'X' : 'O')));
   }
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s2), '날짜별 매트릭스');
   XLSX.writeFile(wb, 'BBTECH_미제출자_'+pStart+'_'+pEnd+(bbFilterLabel() ? '_' + bbFilterLabel().replace(/\s*·\s*/g, '_') : '')+'.xlsx');
@@ -1831,13 +1924,20 @@ async function _rosterPickLatest(dir) {
   }
   return best && best.f;
 }
-async function _rosterLoadFile(f) {
+async function _rosterLoadFile(f, dir) {
   const wb = XLSX.read(new Uint8Array(await f.arrayBuffer()), { type:'array' });
   const list = parseRosterWB(wb);
   if (!list.length) throw new Error(f.name + ' 에서 명단을 읽지 못했습니다.');
+  if (dir && list[0].ar) { try { await _rosterMergeOlder(list, dir, f.name); } catch(e) {} }
   _roster = list; saveRoster();
-  saveRosterMeta({ file: f.name, count: list.length, loadedAt: cstToday(), mtime: f.lastModified });
+  saveRosterMeta({ file: f.name, count: list.length, loadedAt: cstToday(), mtime: f.lastModified, att: _rosterAttSummary(list) });
   return list.length;
+}
+// 근무 기록 범위 요약 (화면 안내용)
+function _rosterAttSummary(list) {
+  const set = new Set();
+  for (const p of (list||[])) for (const a of (p.ar||[])) set.add(a[0] + '~' + a[1]);
+  return [...set].sort();
 }
 async function loadRosterFromFolder() {
   if (!window.showDirectoryPicker) { alert('이 브라우저는 폴더 연결을 지원하지 않습니다 (Chrome·Edge 사용). "👥 명단 업로드"로 파일을 직접 올려 주세요.'); return; }
@@ -1852,8 +1952,9 @@ async function loadRosterFromFolder() {
     }
     const f = await _rosterPickLatest(dir);
     if (!f) { alert('폴더에 엑셀 파일이 없습니다.'); return; }
-    const n = await _rosterLoadFile(f);
-    alert(f.name + '\n명단 ' + n + '명 반영 (배관·용접사)');
+    const n = await _rosterLoadFile(f, dir);
+    const att = (_rosterMeta && _rosterMeta.att) || [];
+    alert(f.name + '\n명단 ' + n + '명 반영 (배관·용접사)' + (att.length ? '\n근무 기록 반영 기간: ' + att.join(', ') + '\n(이 기간에 출근하지 않은 날은 미제출에서 제외)' : ''));
     openRosterCheckModal();
   } catch (err) {
     if (err && err.name === 'AbortError') return;
@@ -1870,7 +1971,7 @@ async function _rosterAutoRefresh() {
     if (!dir || (await dir.queryPermission({ mode:'read' })) !== 'granted') return;
     const f = await _rosterPickLatest(dir);
     if (!f || (_rosterMeta && _rosterMeta.file === f.name && _rosterMeta.mtime === f.lastModified)) return;
-    await _rosterLoadFile(f);
+    await _rosterLoadFile(f, dir);
     if (document.getElementById('hmModalOverlay').style.display === 'flex' && /미제출자/.test(document.getElementById('hmModalTitle').textContent)) openRosterCheckModal();
   } catch(e) {} finally { _rosterAutoChecking = false; }
 }
@@ -2531,6 +2632,9 @@ function effSectionHtml() {
 
 // ── 수정 이력 (최신순) ──────────────────────────────────────────────
 const REVISIONS = [
+  { date: '2026-12-17', items: [
+    '[.1] 미제출자: 통합근무현황의 날짜별 근무(근무·O/T 시간)를 읽어 출근하지 않은 날은 미제출 판정에서 제외. 근무 기록 범위 = 파일 기간 첫날 ~ 근무 입력이 된 마지막 날(TODAY 이하), 그 밖의 날짜는 기존대로 판정. "📁 폴더에서 최신 명단"으로 불러오면 폴더의 이전 파일 근무 기록도 합쳐 씀(겹치면 최신 파일 우선). 기간 내 출근 없는 사람은 "미출근"으로 따로 표시, 엑셀 매트릭스에 "휴" 표시',
+  ]},
   { date: '2026-11-05', items: [
     '[.3] 공사·PRC 필터를 미제출자·효율 분석에도 적용 — 미제출자: 사람마다 기간 시작 14일 전~기간 끝 사이 보고 건수가 가장 많은 공사·PRC(주 공사)로 분류해 해당 인원만 판정(설비 보고가 없는 사람은 "판별 불가"로 따로 표시, 미분류 선택 시 포함). 효율 분석: 진척·설치공수는 해당 설비만, 인원은 기간 중 해당 설비 작업이 있는 사람만(출근공수는 그 사람의 전체 출근). 기간 비교 표도 해당 설비만. 엑셀·이미지 파일명에 필터 표시',
     '[.2] 상단 필터에 공사·PRC 추가 — Daily Report "BB_List" 시트 D열(Capa: 1PATH = 1차 공사, 10K = 2차 공사)과 E열(PRC: Main/Aux/Infra) 기준, 기본값 전체. KPI·공종/업체 차트·공정 단계 현황·TAT·SL1+/SL2 일정에 함께 적용(TAT·SL 제목에 적용 중인 필터 표시). BB_List에 없는 설비명은 "미분류", 설비명 없는 보고는 공사·PRC를 고르면 빠짐. 공사·PRC 값은 sl-schedule.js(일정_가져오기)에 함께 생성',
@@ -4559,7 +4663,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const list = parseRosterWB(wb);
         if (!list.length) { alert('명단을 읽지 못했습니다. 열 이름에 업체/이름/이메일이 있는지 확인하세요.'); return; }
         _roster = list; saveRoster();
-        saveRosterMeta({ file: f.name, count: list.length, loadedAt: cstToday() });
+        saveRosterMeta({ file: f.name, count: list.length, loadedAt: cstToday(), att: _rosterAttSummary(list) });
         e.target.value = '';
         alert('명단 ' + list.length + '명 등록 완료' + (wb.Sheets['통합근무현황'] ? ' (통합근무현황: 배관·용접사)' : ''));
         openRosterCheckModal();
